@@ -79,10 +79,9 @@ jobs:
             }
           done
 
-          # Safaler/ is committed for direct GitHub browsing. It must match
-          # the archive exactly; CI still builds from the extracted ZIP below.
-          diff -qr "$PROJECT_DIR" "$GITHUB_WORKSPACE/Safaler"
-          echo "PASS: extracted ZIP matches the browsable Safaler/ source tree."
+          # The ZIP is the single source of truth for this build.
+          # No extra Safaler/ directory is required in the repository.
+          echo "PASS: source ZIP validated and extracted."
           bash "$PROJECT_DIR/.github/scripts/verify-source-contract.sh" "$PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
