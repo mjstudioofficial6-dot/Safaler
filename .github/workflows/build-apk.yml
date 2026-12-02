@@ -15,43 +15,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-smoke-test:
+  build-apk:
+    name: Build APK and validate SDK (Gradle 9.6.0)
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check and extract Safaler source ZIP
+      - name: Validate and extract Safaler-source.zip
         shell: bash
         run: |
           set -euo pipefail
 
-          # The ZIP must be uploaded to the ROOT of the GitHub repository.
           SOURCE_ZIP="$GITHUB_WORKSPACE/Safaler-source.zip"
           if [[ ! -f "$SOURCE_ZIP" ]]; then
             echo "ERROR: Safaler-source.zip was not found in the repository root." >&2
-            echo "Upload Safaler-source.zip beside the .github folder, then rerun this workflow." >&2
             exit 1
           fi
 
-          # Verify the archive first, then extract its root-level Gradle project.
           unzip -tq "$SOURCE_ZIP"
+          # Reject absolute paths, parent-directory traversal and symlinks
+          # before extraction. This prevents an uploaded ZIP escaping PROJECT_DIR.
+          python3 - "$SOURCE_ZIP" <<'PY'
+          import re
+          import stat
+          import sys
+          import zipfile
+          from pathlib import PurePosixPath
+
+          archive = sys.argv[1]
+          with zipfile.ZipFile(archive) as zf:
+              for item in zf.infolist():
+                  name = item.filename
+                  path = PurePosixPath(name)
+                  mode = item.external_attr >> 16
+                  if (not name or "\\" in name or path.is_absolute()
+                          or ".." in path.parts or re.match(r"^[A-Za-z]:", name)):
+                      raise SystemExit(f"Unsafe ZIP entry rejected: {name!r}")
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"ZIP symlink rejected: {name!r}")
+          print("PASS: ZIP entries use safe relative paths and contain no symlinks.")
+          PY
+
           PROJECT_DIR="$RUNNER_TEMP/safaler-project"
           rm -rf "$PROJECT_DIR"
           mkdir -p "$PROJECT_DIR"
           unzip -q "$SOURCE_ZIP" -d "$PROJECT_DIR"
 
-          # Fail early if the ZIP was made with an unexpected extra parent folder.
-          test -f "$PROJECT_DIR/settings.gradle.kts"
-          test -f "$PROJECT_DIR/build.gradle.kts"
-          test -f "$PROJECT_DIR/app/build.gradle.kts"
-          test -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml"
-          test -f "$PROJECT_DIR/app/src/main/java/com/mjstudio/safaler/MainActivity.java"
-          test -f "$PROJECT_DIR/.github/scripts/emulator-smoke-test.sh"
+          for required in \
+            settings.gradle.kts \
+            build.gradle.kts \
+            gradle.properties \
+            app/build.gradle.kts \
+            app/src/main/AndroidManifest.xml \
+            app/src/main/java/com/mjstudio/safaler/MainActivity.java \
+            .github/scripts/verify-source-contract.sh \
+            .github/scripts/emulator-smoke-test.sh; do
+            test -f "$PROJECT_DIR/$required" || {
+              echo "ERROR: required file is missing from source ZIP: $required" >&2
+              exit 1
+            }
+          done
 
-          echo "Safaler source successfully extracted to: $PROJECT_DIR"
+          # Safaler/ is committed for direct GitHub browsing. It must match
+          # the archive exactly; CI still builds from the extracted ZIP below.
+          diff -qr "$PROJECT_DIR" "$GITHUB_WORKSPACE/Safaler"
+          echo "PASS: extracted ZIP matches the browsable Safaler/ source tree."
+          bash "$PROJECT_DIR/.github/scripts/verify-source-contract.sh" "$PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -59,10 +92,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android SDK API 36 and emulator image
+      - name: Set up Android SDK tools
         uses: android-actions/setup-android@v3
 
-      - name: Install required Android SDK packages
+      - name: Install Android 16 compile SDK and Build Tools
         shell: bash
         run: |
           set -euo pipefail
@@ -70,11 +103,8 @@ jobs:
           yes | sdkmanager --licenses >/dev/null
           set -o pipefail
           sdkmanager \
-            "platform-tools" \
             "platforms;android-36" \
-            "build-tools;36.0.0" \
-            "emulator" \
-            "system-images;android-36;google_apis;x86_64"
+            "build-tools;36.0.0"
 
       - name: Download and verify official Gradle 9.6.0 distribution
         shell: bash
@@ -89,7 +119,7 @@ jobs:
           unzip -q "$GRADLE_ZIP" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/gradle-9.6.0/bin" >> "$GITHUB_PATH"
 
-      - name: Generate genuine Gradle Wrapper and verify Wrapper JAR SHA-256
+      - name: Generate genuine Gradle Wrapper and verify Wrapper JAR
         working-directory: ${{ runner.temp }}/safaler-project
         shell: bash
         run: |
@@ -109,9 +139,63 @@ jobs:
           grep -F "distributionSha256Sum=$GRADLE_ZIP_SHA256" gradle/wrapper/gradle-wrapper.properties
           ./gradlew --no-daemon --version
 
-      - name: Build debug APK
+      - name: Build and verify debug APK
         working-directory: ${{ runner.temp }}/safaler-project
-        run: ./gradlew --no-daemon clean assembleDebug
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew --no-daemon clean assembleDebug
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK_PATH"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK_PATH" \
+            | grep -F "package: name='com.mjstudio.safaler'"
+          mkdir -p "$RUNNER_TEMP/safaler-build-output"
+          cp "$APK_PATH" "$RUNNER_TEMP/safaler-build-output/app-debug.apk"
+          cp .github/scripts/emulator-smoke-test.sh \
+            "$RUNNER_TEMP/safaler-build-output/emulator-smoke-test.sh"
+
+      - name: Upload APK and emulator test script
+        uses: actions/upload-artifact@v4
+        with:
+          name: safaler-build-output
+          path: ${{ runner.temp }}/safaler-build-output/
+          if-no-files-found: error
+          retention-days: 7
+
+  emulator-smoke-test:
+    name: Android 16 emulator and UI smoke test (KVM)
+    needs: build-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK tools
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android 16 emulator and test tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +o pipefail
+          yes | sdkmanager --licenses >/dev/null
+          set -o pipefail
+          sdkmanager \
+            "platform-tools" \
+            "build-tools;36.0.0" \
+            "emulator" \
+            "system-images;android-36;google_apis;x86_64"
+
+      - name: Download APK build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: safaler-build-output
+          path: ${{ runner.temp }}/safaler-test-input
 
       - name: Require KVM and start Android 16 emulator
         shell: bash
@@ -122,6 +206,7 @@ jobs:
             exit 1
           fi
           sudo chmod 666 /dev/kvm
+
           echo "no" | avdmanager create avd \
             --name safaler-api36 \
             --package "system-images;android-36;google_apis;x86_64" \
@@ -152,24 +237,27 @@ jobs:
             fi
             sleep 5
           done
+
           adb shell settings put global window_animation_scale 0
           adb shell settings put global transition_animation_scale 0
           adb shell settings put global animator_duration_scale 0
+          adb shell input keyevent 82 || true
 
-      - name: Run 15-second install, launch, process, activity and Logcat smoke test
-        working-directory: ${{ runner.temp }}/safaler-project
+      - name: Run 15-second startup and card interaction smoke tests
         shell: bash
         run: |
           set -euo pipefail
-          ./.github/scripts/emulator-smoke-test.sh app/build/outputs/apk/debug/app-debug.apk
+          bash "${{ runner.temp }}/safaler-test-input/emulator-smoke-test.sh" \
+            "${{ runner.temp }}/safaler-test-input/app-debug.apk"
 
-      - name: Upload APK and smoke-test logs
+      - name: Upload APK, Logcat and emulator logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: safaler-debug-apk-and-test-logs
+          name: safaler-android16-emulator-test-results
           if-no-files-found: warn
+          retention-days: 7
           path: |
-            ${{ runner.temp }}/safaler-project/app/build/outputs/apk/debug/app-debug.apk
+            ${{ runner.temp }}/safaler-test-input/app-debug.apk
             ${{ github.workspace }}/smoke-test-logcat.txt
             ${{ runner.temp }}/safaler-emulator.log
