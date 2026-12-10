@@ -1,8 +1,8 @@
-name: Safaler Keyboard-Only Android Build and Emulator Test
+name: Safaler Keyboard-Only Android Build and Emulator Smoke Test
 
 on:
   push:
-    branches: [keyboard-only]
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -11,12 +11,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: safaler-keyboard-${{ github.workflow }}-${{ github.ref }}
+  group: safaler-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build APK and Android 16 keyboard smoke test
+    name: Build APK and Android 16 emulator smoke test
     runs-on: ubuntu-24.04
     timeout-minutes: 50
 
@@ -24,13 +24,78 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Verify keyboard-only source contract
+      - name: Verify and extract Keyboard-only source ZIP
         shell: bash
         run: |
           set -euo pipefail
-          bash .github/scripts/verify-source-contract.sh .
-          bash -n .github/scripts/verify-source-contract.sh
-          bash -n .github/scripts/emulator-smoke-test.sh
+
+          # Prefer the current Keyboard-only archive. Keep the old filename as
+          # a compatibility fallback for repositories that have not renamed it.
+          SOURCE_ZIP="$GITHUB_WORKSPACE/Safaler-Keyboard-Only-source.zip"
+          if [[ ! -f "$SOURCE_ZIP" ]]; then
+            SOURCE_ZIP="$GITHUB_WORKSPACE/Safaler-source.zip"
+          fi
+          PROJECT_DIR="$RUNNER_TEMP/safaler-project"
+
+          if [[ ! -f "$SOURCE_ZIP" ]]; then
+            echo "ERROR: place Safaler-Keyboard-Only-source.zip in the repository root." >&2
+            echo "The legacy Safaler-source.zip name is also accepted." >&2
+            exit 1
+          fi
+
+          echo "Using source archive: $(basename "$SOURCE_ZIP")"
+          unzip -tq "$SOURCE_ZIP"
+
+          # Reject absolute paths, parent traversal, Windows drive paths and symlinks.
+          python3 - "$SOURCE_ZIP" <<'PY'
+          import re
+          import stat
+          import sys
+          import zipfile
+          from pathlib import PurePosixPath
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              for item in archive.infolist():
+                  name = item.filename
+                  path = PurePosixPath(name)
+                  mode = item.external_attr >> 16
+                  if (
+                      not name
+                      or "\\" in name
+                      or path.is_absolute()
+                      or ".." in path.parts
+                      or re.match(r"^[A-Za-z]:", name)
+                  ):
+                      raise SystemExit(f"Unsafe ZIP entry rejected: {name!r}")
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"ZIP symlink rejected: {name!r}")
+          print("PASS: source ZIP paths are safe and contain no symlinks.")
+          PY
+
+          rm -rf "$PROJECT_DIR"
+          mkdir -p "$PROJECT_DIR"
+          unzip -q "$SOURCE_ZIP" -d "$PROJECT_DIR"
+
+          for required in \
+            settings.gradle.kts \
+            build.gradle.kts \
+            gradle.properties \
+            app/build.gradle.kts \
+            app/src/main/AndroidManifest.xml \
+            app/src/main/java/com/mjstudio/safaler/MainActivity.java \
+            .github/scripts/verify-source-contract.sh \
+            .github/scripts/emulator-smoke-test.sh; do
+            test -f "$PROJECT_DIR/$required" || {
+              echo "ERROR: required source file missing from ZIP: $required" >&2
+              exit 1
+            }
+          done
+
+          bash "$PROJECT_DIR/.github/scripts/verify-source-contract.sh" "$PROJECT_DIR"
+          bash -n "$PROJECT_DIR/.github/scripts/verify-source-contract.sh"
+          bash -n "$PROJECT_DIR/.github/scripts/emulator-smoke-test.sh"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "PASS: Keyboard-only source ZIP verified and extracted to $PROJECT_DIR."
 
       - name: Set up Temurin JDK 17
         uses: actions/setup-java@v6
@@ -73,14 +138,16 @@ jobs:
           unzip -q "$GRADLE_ZIP" -d "$RUNNER_TEMP"
           test -x "$RUNNER_TEMP/gradle-9.6.0/bin/gradle"
 
-      - name: Generate genuine Gradle Wrapper and verify checksums
+      - name: Generate genuine Gradle Wrapper and verify official checksums
+        working-directory: ${{ runner.temp }}/safaler-project
         shell: bash
         run: |
           set -euo pipefail
           GRADLE_ZIP_SHA256="bbaeb2fef8710818cf0e261201dab964c572f92b942812df0c3620d62a529a01"
           WRAPPER_JAR_SHA256="497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7"
           "$RUNNER_TEMP/gradle-9.6.0/bin/gradle" \
-            --no-daemon wrapper \
+            --no-daemon \
+            wrapper \
             --gradle-version 9.6.0 \
             --distribution-type bin \
             --gradle-distribution-sha256-sum "$GRADLE_ZIP_SHA256"
@@ -89,12 +156,15 @@ jobs:
           test -f gradle/wrapper/gradle-wrapper.properties
           echo "$WRAPPER_JAR_SHA256  gradle/wrapper/gradle-wrapper.jar" \
             | sha256sum --check --strict
-          grep -F "distributionSha256Sum=$GRADLE_ZIP_SHA256" gradle/wrapper/gradle-wrapper.properties
+          grep -F "distributionSha256Sum=$GRADLE_ZIP_SHA256" \
+            gradle/wrapper/gradle-wrapper.properties
 
       - name: Verify Gradle Wrapper runtime and selected version
+        working-directory: ${{ runner.temp }}/safaler-project
         run: ./gradlew --no-daemon --version
 
       - name: Build and verify debug APK
+        working-directory: ${{ runner.temp }}/safaler-project
         shell: bash
         run: |
           set -euo pipefail
@@ -103,7 +173,7 @@ jobs:
           test -s "$APK_PATH"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK_PATH" \
             | grep -F "package: name='com.mjstudio.safaler'"
-          echo "PASS: keyboard-only debug APK exists and package name is correct."
+          echo "PASS: Keyboard-only debug APK exists and package name is correct."
 
       - name: Enable KVM hardware acceleration
         shell: bash
@@ -130,15 +200,16 @@ jobs:
           disable-linux-hw-accel: false
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim -accel on
           disable-animations: true
+          working-directory: ${{ runner.temp }}/safaler-project
           script: bash .github/scripts/emulator-smoke-test.sh app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Upload keyboard-only APK and Android 16 smoke-test log
+      - name: Upload debug APK and Android 16 smoke-test log
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: safaler-keyboard-only-debug-apk-and-test-results
           path: |
-            app/build/outputs/apk/debug/app-debug.apk
-            smoke-test-logcat.txt
+            ${{ runner.temp }}/safaler-project/app/build/outputs/apk/debug/app-debug.apk
+            ${{ github.workspace }}/smoke-test-logcat.txt
           if-no-files-found: warn
           retention-days: 14
