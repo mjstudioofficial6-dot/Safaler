@@ -1,4 +1,4 @@
-name: Card Pattern Prediction APK - Build and Android 16 Test
+name: Card Pattern Prediction APK - Extract, Build and Android 16 Test
 
 on:
   push:
@@ -16,19 +16,80 @@ concurrency:
 
 jobs:
   build-test:
-    name: Build, unit test and Android 16 emulator smoke test
+    name: Extract source ZIP, build, unit test and Android 16 emulator test
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 60
     steps:
-      - name: Checkout feature source
+      - name: Checkout workflow and source archive
         uses: actions/checkout@v7
 
-      - name: Verify source contract
+      - name: Verify and extract the supplied source ZIP
+        shell: bash
         run: |
           set -euo pipefail
-          bash .github/scripts/verify-source-contract.sh .
-          bash -n .github/scripts/verify-source-contract.sh
-          bash -n .github/scripts/emulator-smoke-test.sh
+          SOURCE_ZIP="$GITHUB_WORKSPACE/416-card-predictor-source.zip"
+          PROJECT_DIR="$RUNNER_TEMP/416-card-predictor-project"
+
+          if [[ ! -s "$SOURCE_ZIP" ]]; then
+            echo "ERROR: 416-card-predictor-source.zip must be present in the repository root." >&2
+            exit 1
+          fi
+          unzip -tq "$SOURCE_ZIP"
+
+          # Reject unsafe paths, symlinks and unexpectedly large archives before extraction.
+          python3 - "$SOURCE_ZIP" <<'PY'
+          import re
+          import stat
+          import sys
+          import zipfile
+          from pathlib import PurePosixPath
+
+          archive_path = sys.argv[1]
+          max_entries = 5000
+          max_uncompressed = 100 * 1024 * 1024
+          with zipfile.ZipFile(archive_path) as archive:
+              entries = archive.infolist()
+              if len(entries) > max_entries:
+                  raise SystemExit(f"Too many ZIP entries: {len(entries)}")
+              total_size = sum(item.file_size for item in entries)
+              if total_size > max_uncompressed:
+                  raise SystemExit(f"ZIP expands beyond {max_uncompressed} bytes")
+              for item in entries:
+                  name = item.filename
+                  path = PurePosixPath(name)
+                  mode = item.external_attr >> 16
+                  if (not name or "\\" in name or path.is_absolute()
+                      or ".." in path.parts or re.match(r"^[A-Za-z]:", name)):
+                      raise SystemExit(f"Unsafe ZIP entry rejected: {name!r}")
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"ZIP symlink rejected: {name!r}")
+          print("PASS: ZIP integrity, paths, symlinks and extraction size verified.")
+          PY
+
+          rm -rf "$PROJECT_DIR"
+          mkdir -p "$PROJECT_DIR"
+          unzip -q "$SOURCE_ZIP" -d "$PROJECT_DIR"
+
+          for required in \
+            settings.gradle.kts \
+            build.gradle.kts \
+            gradle.properties \
+            app/build.gradle.kts \
+            app/src/main/AndroidManifest.xml \
+            app/src/main/java/com/mjstudio/cardpredictor/MainActivity.kt \
+            .github/scripts/verify-source-contract.sh \
+            .github/scripts/emulator-smoke-test.sh; do
+            test -s "$PROJECT_DIR/$required" || {
+              echo "ERROR: required file missing from extracted ZIP: $required" >&2
+              exit 1
+            }
+          done
+
+          bash "$PROJECT_DIR/.github/scripts/verify-source-contract.sh" "$PROJECT_DIR"
+          bash -n "$PROJECT_DIR/.github/scripts/verify-source-contract.sh"
+          bash -n "$PROJECT_DIR/.github/scripts/emulator-smoke-test.sh"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "PASS: source ZIP extracted to $PROJECT_DIR."
 
       - name: Set up Temurin JDK 17
         uses: actions/setup-java@v6
@@ -59,18 +120,22 @@ jobs:
         run: |
           set -euo pipefail
           SHA="bbaeb2fef8710818cf0e261201dab964c572f92b942812df0c3620d62a529a01"
-          curl --fail --location --retry 3 https://services.gradle.org/distributions/gradle-9.6.0-bin.zip -o "$RUNNER_TEMP/gradle.zip"
-          echo "$SHA  $RUNNER_TEMP/gradle.zip" | sha256sum --check --strict
-          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          curl --fail --location --retry 3 \
+            https://services.gradle.org/distributions/gradle-9.6.0-bin.zip \
+            -o "$RUNNER_TEMP/gradle-9.6.0-bin.zip"
+          echo "$SHA  $RUNNER_TEMP/gradle-9.6.0-bin.zip" | sha256sum --check --strict
+          unzip -q "$RUNNER_TEMP/gradle-9.6.0-bin.zip" -d "$RUNNER_TEMP"
 
       - name: Generate and verify Gradle Wrapper
+        working-directory: ${{ runner.temp }}/416-card-predictor-project
         shell: bash
         run: |
           set -euo pipefail
           DIST_SHA="bbaeb2fef8710818cf0e261201dab964c572f92b942812df0c3620d62a529a01"
           WRAPPER_SHA="497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7"
-          "$RUNNER_TEMP/gradle-9.6.0/bin/gradle" --no-daemon wrapper --gradle-version 9.6.0 \
-            --distribution-type bin --gradle-distribution-sha256-sum "$DIST_SHA"
+          "$RUNNER_TEMP/gradle-9.6.0/bin/gradle" --no-daemon wrapper \
+            --gradle-version 9.6.0 --distribution-type bin \
+            --gradle-distribution-sha256-sum "$DIST_SHA"
           test -x ./gradlew
           test -f gradle/wrapper/gradle-wrapper.jar
           echo "$WRAPPER_SHA  gradle/wrapper/gradle-wrapper.jar" | sha256sum --check --strict
@@ -78,26 +143,32 @@ jobs:
           ./gradlew --no-daemon --version
 
       - name: Run unit tests and build debug APK
+        working-directory: ${{ runner.temp }}/416-card-predictor-project
         run: ./gradlew --no-daemon clean testDebugUnitTest assembleDebug
 
       - name: Verify APK package
+        working-directory: ${{ runner.temp }}/416-card-predictor-project
+        shell: bash
         run: |
           set -euo pipefail
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -s "$APK"
-          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" | grep -F "package: name='com.mjstudio.cardpredictor'"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" \
+            | grep -F "package: name='com.mjstudio.cardpredictor'"
 
       - name: Enable KVM hardware acceleration
+        shell: bash
         run: |
           set -euo pipefail
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=/dev/kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
           test -e /dev/kvm
           sudo chmod 666 /dev/kvm
           "$ANDROID_HOME/emulator/emulator" -accel-check
 
-      - name: Android 16 emulator smoke test
+      - name: Android 16 emulator instrumentation and smoke tests
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 36
@@ -107,28 +178,37 @@ jobs:
           disable-linux-hw-accel: false
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -no-audio -no-boot-anim -accel on
           disable-animations: true
+          working-directory: ${{ runner.temp }}/416-card-predictor-project
           script: |
             ./gradlew --no-daemon connectedDebugAndroidTest
             bash .github/scripts/emulator-smoke-test.sh app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Package complete source ZIP
+      - name: Package extracted source for download
         if: always()
+        shell: bash
         run: |
           set -euo pipefail
-          zip -qr "$RUNNER_TEMP/416-card-predictor-source.zip" . -x '.git/*' 'app/build/*' '.gradle/*'
-          unzip -tq "$RUNNER_TEMP/416-card-predictor-source.zip"
+          PROJECT_DIR="$RUNNER_TEMP/416-card-predictor-project"
+          if [[ -d "$PROJECT_DIR" ]]; then
+            cd "$PROJECT_DIR"
+            zip -qr "$RUNNER_TEMP/416-card-predictor-source-built.zip" . \
+              -x '.git/*' 'app/build/*' '.gradle/*'
+            unzip -tq "$RUNNER_TEMP/416-card-predictor-source-built.zip"
+          else
+            echo "Source ZIP extraction did not complete; no extracted-source archive to package."
+          fi
 
-      - name: Upload source ZIP, APK and smoke-test log
+      - name: Upload APK, extracted source ZIP and test reports
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: card-pattern-prediction-build-${{ github.run_number }}
           path: |
-            ${{ runner.temp }}/416-card-predictor-source.zip
-            app/build/outputs/apk/debug/app-debug.apk
-            smoke-test-logcat.txt
-            app/build/reports/tests/testDebugUnitTest/**
-            app/build/outputs/androidTest-results/connected/**
-            app/build/reports/androidTests/connected/**
+            ${{ runner.temp }}/416-card-predictor-project/app/build/outputs/apk/debug/app-debug.apk
+            ${{ runner.temp }}/416-card-predictor-source-built.zip
+            ${{ runner.temp }}/416-card-predictor-project/smoke-test-logcat.txt
+            ${{ runner.temp }}/416-card-predictor-project/app/build/reports/tests/testDebugUnitTest/**
+            ${{ runner.temp }}/416-card-predictor-project/app/build/outputs/androidTest-results/connected/**
+            ${{ runner.temp }}/416-card-predictor-project/app/build/reports/androidTests/connected/**
           if-no-files-found: warn
           retention-days: 14
