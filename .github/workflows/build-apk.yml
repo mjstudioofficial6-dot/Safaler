@@ -33,7 +33,7 @@ jobs:
           PROJECT_DIR="$RUNNER_TEMP/safaler-project"
 
           if [[ ! -f "$SOURCE_ZIP" ]]; then
-            echo "ERROR: Safaler-source.zip was not found in the repository root." >&2
+            echo "ERROR: Safaler-Keybord-Only-source.zip was not found in the repository root." >&2
             exit 1
           fi
 
